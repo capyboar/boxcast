@@ -6,15 +6,20 @@
 #include <pulse/pulseaudio.h>
 #include <pulse/simple.h>
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdio.h>
 
 #define BC_RATE 48000
 #define BC_CH 2
 #define BC_FRAME 960 /* 20 ms */
 #define BC_FRAME_BYTES (BC_FRAME * BC_CH * 2)
+#define BC_RING_CAP (BC_RATE * 3)          /* 3 s, holds audio if the sink is slow to start */
+#define BC_PRIME_SAMPLES (BC_FRAME * 10)   /* 200 ms: covers 0-60 ms jitter plus an 80 ms burst */
+#define BC_HIGH_SAMPLES (BC_FRAME * 60)    /* 1200 ms: keep startup backlog */
+#define BC_TRIM_SAMPLES (BC_FRAME * 15)    /* 300 ms */
+#define BC_FADE_SAMPLES (BC_RATE * 3 / 1000) /* 3 ms */
 
 struct bc_audio {
 	char monitor[256];
@@ -37,6 +42,16 @@ struct bc_audio {
 	int mono_n;
 	uint8_t rem[4];
 	int rem_n;
+
+	/* Mic jitter ring. The WebSocket thread only pushes; PulseAudio's write
+	 * callback pulls on the sink clock, so delivery jitter cannot underrun
+	 * the playback stream. */
+	pthread_mutex_t ring_mu;
+	int16_t ring[BC_RING_CAP];
+	int ring_r;
+	int ring_n;
+	int mic_playing;
+	int16_t last_sample;
 };
 
 static int rms_s16(const int16_t *s, int n)
@@ -237,11 +252,116 @@ static void close_pulse_locked(bc_audio *a)
 	}
 }
 
+static void ring_drop_oldest(bc_audio *a, int drop)
+{
+	if (drop <= 0)
+		return;
+	if (drop > a->ring_n)
+		drop = a->ring_n;
+	a->ring_r = (a->ring_r + drop) % BC_RING_CAP;
+	a->ring_n -= drop;
+}
+
+static void ring_push(bc_audio *a, const int16_t *src, int n)
+{
+	int i;
+	for (i = 0; i < n; i++) {
+		int w;
+		if (a->ring_n == BC_RING_CAP)
+			ring_drop_oldest(a, 1);
+		w = (a->ring_r + a->ring_n) % BC_RING_CAP;
+		a->ring[w] = src[i];
+		a->ring_n++;
+	}
+	/* While priming, keep samples up to the ring capacity. The playback
+	 * callback may not run until the sink starts, and dropping then would
+	 * shorten the tone. Latency is trimmed once playback is running. */
+	if (a->mic_playing && a->ring_n > BC_HIGH_SAMPLES)
+		ring_drop_oldest(a, a->ring_n - BC_TRIM_SAMPLES);
+}
+
+static int16_t ring_pop(bc_audio *a)
+{
+	int16_t v = a->ring[a->ring_r];
+	a->ring_r = (a->ring_r + 1) % BC_RING_CAP;
+	a->ring_n--;
+	return v;
+}
+
+/* Fill one stereo playback request from the jitter ring, or with silence. */
+static void fill_playback(bc_audio *a, int16_t *stereo, int frames)
+{
+	int i;
+	int fade_left = 0;
+	int16_t fade_from = 0;
+
+	pthread_mutex_lock(&a->ring_mu);
+	if (!a->mic_on) {
+		a->ring_n = 0;
+		a->ring_r = 0;
+		a->mic_playing = 0;
+		a->last_sample = 0;
+	}
+	if (a->mic_on && !a->mic_playing && a->ring_n >= BC_PRIME_SAMPLES) {
+		a->mic_playing = 1;
+		if (a->ring_n > BC_HIGH_SAMPLES)
+			ring_drop_oldest(a, a->ring_n - BC_TRIM_SAMPLES);
+	}
+
+	for (i = 0; i < frames; i++) {
+		int16_t sample = 0;
+		if (a->mic_on && a->mic_playing) {
+			if (a->ring_n > 0) {
+				sample = ring_pop(a);
+				a->last_sample = sample;
+			} else {
+				/* Starved: fade the last sample to silence, then re-prime. */
+				a->mic_playing = 0;
+				fade_from = a->last_sample;
+				fade_left = BC_FADE_SAMPLES;
+				a->last_sample = 0;
+			}
+		}
+		if (fade_left > 0) {
+			sample = (int16_t)((int)fade_from * fade_left / BC_FADE_SAMPLES);
+			fade_left--;
+		}
+		stereo[i * 2] = sample;
+		stereo[i * 2 + 1] = sample;
+	}
+	pthread_mutex_unlock(&a->ring_mu);
+}
+
+static void on_play_write(pa_stream *stream, size_t nbytes, void *userdata)
+{
+	bc_audio *a = userdata;
+	int16_t stereo[BC_FRAME * BC_CH * 2];
+	const size_t frame_bytes = BC_CH * 2;
+
+	if (!a->running || nbytes == 0)
+		return;
+	while (nbytes >= frame_bytes) {
+		size_t chunk = nbytes;
+		int frames;
+		if (chunk > sizeof stereo)
+			chunk = sizeof stereo;
+		chunk -= chunk % frame_bytes;
+		if (chunk == 0)
+			break;
+		frames = (int)(chunk / frame_bytes);
+		fill_playback(a, stereo, frames);
+		if (pa_stream_write(stream, stereo, chunk, NULL, 0, PA_SEEK_RELATIVE) < 0)
+			return;
+		nbytes -= chunk;
+	}
+}
+
 bc_audio *bc_audio_create(const char *monitor, const char *mic_sink, int silent_rms)
 {
 	bc_audio *a = calloc(1, sizeof *a);
 	if (!a)
 		return NULL;
+	pthread_mutex_init(&a->ring_mu, NULL);
 	a->silent_rms = silent_rms;
 	snprintf(a->mic_sink, sizeof a->mic_sink, "%s",
 		 mic_sink && mic_sink[0] ? mic_sink : "boxcast_mic");
@@ -257,6 +377,7 @@ void bc_audio_destroy(bc_audio *a)
 	if (!a)
 		return;
 	bc_audio_stop(a);
+	pthread_mutex_destroy(&a->ring_mu);
 	free(a);
 }
 
@@ -323,18 +444,16 @@ int bc_audio_start(bc_audio *a, bc_audio_packet_fn cb, void *user)
 	}
 
 	memset(&play_attr, 0xff, sizeof play_attr);
-	/* Browser mic audio arrives over Wi-Fi with jitter. Keep a 160 ms target
-	 * buffer and allow up to 480 ms so bursts are absorbed instead of dropped.
-	 * prebuf stays at the PulseAudio default (tlength): with prebuf = 0 the
-	 * stream starts empty, and once it has been idle/underrun for a while
-	 * later mic audio is accepted but never played, so the mic goes silent
-	 * whenever it is switched on more than a moment after the session starts
-	 * or pauses mid-use. */
-	play_attr.tlength = BC_FRAME_BYTES * 8;
-	play_attr.maxlength = BC_FRAME_BYTES * 24;
+	/* The sink clock pulls from the jitter ring in the write callback.
+	 * Keep PulseAudio's own buffer short (40 ms) and always feed it, with
+	 * silence while the ring is priming or the mic is off, so the stream
+	 * never underruns and never waits on the default prebuf. */
+	play_attr.tlength = BC_FRAME_BYTES * 2;
+	play_attr.maxlength = BC_FRAME_BYTES * 8;
 	play_attr.minreq = BC_FRAME_BYTES;
 	a->play = pa_stream_new(a->ctx, "browser-mic", &ss, NULL);
 	if (a->play) {
+		pa_stream_set_write_callback(a->play, on_play_write, a);
 		if (pa_stream_connect_playback(a->play, a->mic_sink, &play_attr,
 					       PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE,
 					       NULL, NULL) < 0) {
@@ -412,54 +531,21 @@ void bc_audio_stop(bc_audio *a)
 
 int bc_audio_play_pcm(bc_audio *a, const uint8_t *pcm, int len)
 {
-	int16_t stereo[BC_FRAME * BC_CH * 4];
+	int16_t mono[BC_FRAME * 4];
 	int samples;
 	int i;
-	size_t bytes;
-	size_t writable;
 
 	if (!a || !a->running || !a->mic_on || !pcm || len < 2 || (len & 1))
 		return -1;
 	samples = len / 2;
 	if (samples > BC_FRAME * 4)
 		samples = BC_FRAME * 4;
-	for (i = 0; i < samples; i++) {
-		int16_t sample;
-		memcpy(&sample, pcm + i * 2, 2);
-		stereo[i * 2] = sample;
-		stereo[i * 2 + 1] = sample;
-	}
-	bytes = (size_t)samples * BC_CH * 2;
-	if (!a->ml || !a->play)
-		return -1;
+	for (i = 0; i < samples; i++)
+		memcpy(&mono[i], pcm + i * 2, 2);
 
-	/* Never block the HTTP thread. A mic sink with no reader used to stall
-	 * pa_simple_write for about 2 seconds and freeze /ws. */
-	pa_threaded_mainloop_lock(a->ml);
-	if (!a->play || pa_stream_get_state(a->play) != PA_STREAM_READY) {
-		pa_threaded_mainloop_unlock(a->ml);
-		return -1;
-	}
-	writable = pa_stream_writable_size(a->play);
-	if (writable == (size_t)-1 || writable == 0) {
-		/* Buffer truly full: drop this chunk rather than block /ws. */
-		pa_threaded_mainloop_unlock(a->ml);
-		return 0;
-	}
-	if (writable < bytes) {
-		/* Nearly full: write what fits (whole stereo frames) instead of
-		 * discarding the entire chunk. */
-		bytes = writable - (writable % (BC_CH * 2));
-		if (bytes == 0) {
-			pa_threaded_mainloop_unlock(a->ml);
-			return 0;
-		}
-	}
-	if (pa_stream_write(a->play, stereo, bytes, NULL, 0, PA_SEEK_RELATIVE) < 0) {
-		pa_threaded_mainloop_unlock(a->ml);
-		return -1;
-	}
-	pa_threaded_mainloop_unlock(a->ml);
+	pthread_mutex_lock(&a->ring_mu);
+	ring_push(a, mono, samples);
+	pthread_mutex_unlock(&a->ring_mu);
 	return 0;
 }
 
@@ -477,9 +563,23 @@ void bc_audio_set_mic_active(bc_audio *a, bool on)
 {
 	if (!a)
 		return;
+	pthread_mutex_lock(&a->ring_mu);
 	a->mic_on = on ? 1 : 0;
+	if (!on) {
+		a->ring_n = 0;
+		a->ring_r = 0;
+		a->mic_playing = 0;
+		a->last_sample = 0;
+	} else {
+		/* Fresh mic-on always primes, so a delayed start cannot play a
+		 * partial burst and then stall. */
+		a->mic_playing = 0;
+	}
+	pthread_mutex_unlock(&a->ring_mu);
 	if (on || !a->ml || !a->play)
 		return;
+	/* Drop audio already handed to PulseAudio so mic-off is silent promptly.
+	 * Lock order matches the write callback: mainloop, then ring mutex. */
 	pa_threaded_mainloop_lock(a->ml);
 	if (a->play && pa_stream_get_state(a->play) == PA_STREAM_READY) {
 		pa_operation *op = pa_stream_flush(a->play, NULL, NULL);
