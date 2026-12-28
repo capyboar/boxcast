@@ -836,7 +836,7 @@
     let stream = null;
     let video = null;
     state.camOpening = true;
-    showOverlay("Opening camera…");
+    showOverlay("Starting camera…");
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
@@ -887,7 +887,7 @@
       }
       stopCamera(false);
       const name = err && err.name ? err.name : "Unknown error";
-      flashOverlay("Cannot open camera: " + name, 4000);
+      flashOverlay("Couldn't start camera: " + name, 4000);
     } finally {
       state.camOpening = false;
     }
@@ -945,8 +945,8 @@
 
   function showMicError(err) {
     const name = err && err.name ? err.name : "Unknown error";
-    showOverlay("Cannot open microphone: " + name);
-    setTimeout(() => { if (state.ws && overlay.textContent.indexOf("Cannot open microphone") === 0) hideOverlay(); }, 4000);
+    showOverlay("Couldn't start microphone: " + name);
+    setTimeout(() => { if (state.ws && overlay.textContent.indexOf("Couldn't start microphone") === 0) hideOverlay(); }, 4000);
   }
 
   function useScriptProcessor(ctx, source, mute, gen) {
@@ -1040,7 +1040,7 @@
     }
     state.micOpening = true;
     unlockAudio();
-    showOverlay("Opening microphone…");
+    showOverlay("Starting microphone…");
     try {
       const started = await startMicCapture(streamPromise);
       if (!started) return;
