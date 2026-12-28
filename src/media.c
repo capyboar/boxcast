@@ -9,6 +9,8 @@
 #include <string.h>
 #include <turbojpeg.h>
 
+static int pend_push(bc_media *m, uint8_t *frame, int len);
+
 #define BC_TILE 256
 #define BC_TILE_HDR 10
 #define BC_MOTION_QUALITY 60
@@ -38,6 +40,12 @@ struct bc_media {
 	int64_t last_large_ms;
 	int width;
 	int height;
+	/* Tiles of the frame being built; held back so the last one can carry FRAME_END. */
+	uint8_t **pend;
+	int *pend_len;
+	int pend_n;
+	int pend_cap;
+	bool pend_oom;
 };
 
 static void on_pcm(const uint8_t *data, int len, void *user)
@@ -95,7 +103,7 @@ static int emit_tile(bc_media *m, const bc_rect *r, bool force, int samp, int qu
 	uint8_t *frame;
 	int flen;
 	int idx;
-	if (bc_capture_rect(m->cap, r, m->tile) < 0)
+	if (bc_capture_snapshot_rect(m->cap, r, m->tile) < 0)
 		return -1;
 	if (!force && tile_unchanged(m, r, m->tile))
 		return 0;
@@ -112,9 +120,8 @@ static int emit_tile(bc_media *m, const bc_rect *r, bool force, int samp, int qu
 	put_u16(frame + 6, (unsigned)r->w);
 	put_u16(frame + 8, (unsigned)r->h);
 	memcpy(frame + BC_TILE_HDR, jpeg, (size_t)jlen);
-	if (m->tile_cb)
-		m->tile_cb(frame, flen, m->tile_user);
-	free(frame);
+	if (pend_push(m, frame, flen) < 0)
+		free(frame);
 	tile_store(m, r, m->tile);
 	idx = tile_index(m, r);
 	if (idx >= 0 && m->needs_sharpen) {
@@ -127,6 +134,57 @@ static int emit_tile(bc_media *m, const bc_rect *r, bool force, int samp, int qu
 		}
 	}
 	return 1;
+}
+
+
+#define BC_FRAME_END 1
+
+static int pend_push(bc_media *m, uint8_t *frame, int len)
+{
+	if (m->pend_n == m->pend_cap) {
+		int nc = m->pend_cap ? m->pend_cap * 2 : 64;
+		uint8_t **np = realloc(m->pend, (size_t)nc * sizeof *np);
+		int *nl;
+		if (!np) {
+			m->pend_oom = true;
+			return -1;
+		}
+		m->pend = np;
+		nl = realloc(m->pend_len, (size_t)nc * sizeof *nl);
+		if (!nl) {
+			m->pend_oom = true;
+			return -1;
+		}
+		m->pend_len = nl;
+		m->pend_cap = nc;
+	}
+	m->pend[m->pend_n] = frame;
+	m->pend_len[m->pend_n] = len;
+	m->pend_n++;
+	return 0;
+}
+
+/* Start a logical frame: one coherent snapshot for every tile emitted until frame_end. */
+static void frame_begin(bc_media *m)
+{
+	if (bc_capture_snapshot(m->cap) < 0)
+		bc_log_warn("screen snapshot failed");
+}
+
+/* Send the held tiles of this frame; the last one carries FRAME_END in byte 1. */
+static void frame_end(bc_media *m)
+{
+	int i;
+	if (m->pend_n > 0) {
+		m->pend[m->pend_n - 1][1] |= BC_FRAME_END;
+		for (i = 0; i < m->pend_n; i++) {
+			if (m->tile_cb)
+				m->tile_cb(m->pend[i], m->pend_len[i], m->tile_user);
+			free(m->pend[i]);
+		}
+	}
+	m->pend_n = 0;
+	m->pend_oom = false;
 }
 
 static int emit_rect_tiles(bc_media *m, const bc_rect *area, bool force, int samp, int quality, bool mark_sharpen)
@@ -263,7 +321,10 @@ static void *video_thread(void *arg)
 		now = bc_now_ms();
 		if (waited <= 0 && !m->force_full) {
 			if (any_sharpen(m)) {
-				int sharp = emit_sharpen(m, now);
+				int sharp;
+				frame_begin(m);
+				sharp = emit_sharpen(m, now);
+				frame_end(m);
 				if (sharp > 0)
 					bc_log_debug("sharpened %d tiles 4:4:4 q=%d", sharp, quality);
 			}
@@ -284,7 +345,10 @@ static void *video_thread(void *arg)
 						  force || !bc_capture_has_damage(m->cap));
 			if (n <= 0) {
 				if (any_sharpen(m)) {
-					int sharp = emit_sharpen(m, bc_now_ms());
+					int sharp;
+					frame_begin(m);
+					sharp = emit_sharpen(m, bc_now_ms());
+					frame_end(m);
 					if (sharp > 0)
 						bc_log_debug("sharpened %d tiles 4:4:4 q=%d", sharp, quality);
 				}
@@ -303,6 +367,7 @@ static void *video_thread(void *arg)
 				m->motion_frames = 0;
 			}
 			t0 = bc_now_ms();
+			frame_begin(m);
 			for (i = 0; i < n; i++) {
 				int rc;
 				if (motion)
@@ -315,6 +380,7 @@ static void *video_thread(void *arg)
 				}
 				sent += rc;
 			}
+			frame_end(m);
 			if (sent > 0)
 				bc_log_debug("sent %d jpeg tiles %s", sent, motion ? "4:2:0" : "4:4:4");
 			{
@@ -325,7 +391,10 @@ static void *video_thread(void *arg)
 		}
 
 		if (any_sharpen(m)) {
-			int sharp = emit_sharpen(m, bc_now_ms());
+			int sharp;
+			frame_begin(m);
+			sharp = emit_sharpen(m, bc_now_ms());
+			frame_end(m);
 			if (sharp > 0)
 				bc_log_debug("sharpened %d tiles 4:4:4 q=%d", sharp, quality);
 		}
@@ -439,6 +508,14 @@ void bc_media_stop(bc_media *m)
 	free(m->prev);
 	free(m->needs_sharpen);
 	free(m->tile_motion_ms);
+	for (int pi = 0; pi < m->pend_n; pi++)
+		free(m->pend[pi]);
+	free(m->pend);
+	free(m->pend_len);
+	m->pend = NULL;
+	m->pend_len = NULL;
+	m->pend_n = 0;
+	m->pend_cap = 0;
 	m->tile = NULL;
 	m->prev = NULL;
 	m->needs_sharpen = NULL;

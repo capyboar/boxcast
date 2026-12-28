@@ -1,4 +1,7 @@
 #include "session.h"
+#ifdef WXCAST
+#include "actions.h"
+#endif
 #include "log.h"
 #include "media.h"
 #include "util.h"
@@ -253,6 +256,14 @@ static void handle_input_json(bc_session_mgr *s, const char *msg, int len)
 				}
 			}
 		}
+#ifdef WXCAST
+	} else if (!strcmp(t, "action")) {
+		json_object *jn;
+		const char *name = NULL;
+		if (json_object_object_get_ex(o, "name", &jn))
+			name = json_object_get_string(jn);
+		wx_action_spawn(name, s->cfg.display);
+#endif
 	} else if (!strcmp(t, "clip")) {
 		json_object *js;
 		if (json_object_object_get_ex(o, "s", &js) && s->clip)
@@ -367,6 +378,10 @@ static int start_session(bc_session_mgr *s, bc_conn *conn)
 	s->desk_h = bc_media_height(s->media);
 	if (!s->input)
 		s->input = bc_input_open(s->cfg.display, s->desk_w, s->desk_h);
+#ifdef WXCAST
+		if (s->input)
+			bc_input_set_allow_escape(s->input, s->cfg.allow_escape);
+#endif
 	if (!s->clip)
 		s->clip = bc_clip_open(s->cfg.display);
 	s->last_hb = bc_now_ms();
@@ -496,6 +511,14 @@ void bc_session_on_ws_msg(bc_session_mgr *s, bc_conn *conn, const char *data, in
 		if (json_object_object_get_ex(o, "on", &jo))
 			on = json_object_get_boolean(jo);
 		bc_webcam_set_enabled(s->webcam, on);
+#ifdef WXCAST
+	} else if (!strcmp(type, "action")) {
+		json_object *jn;
+		const char *name = NULL;
+		if (json_object_object_get_ex(o, "name", &jn))
+			name = json_object_get_string(jn);
+		wx_action_spawn(name, s->cfg.display);
+#endif
 	} else if (!strcmp(type, "hb")) {
 		/* heartbeat already stamped */
 	}

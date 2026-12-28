@@ -5,49 +5,70 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *env_or(const char *name, const char *fallback)
+#ifdef WXCAST
+#define BC_DEFAULT_MIC_SINK "wxcast_mic"
+#define BC_APP_NAME "wxcast"
+static const char *env_pick(const char *wxname, const char *bcname)
 {
-	const char *v = getenv(name);
-	return (v && v[0]) ? v : fallback;
+	const char *v = getenv(wxname);
+	if (v && v[0])
+		return v;
+	v = getenv(bcname);
+	return (v && v[0]) ? v : NULL;
+}
+#else
+#define BC_APP_NAME "boxcast"
+#define BC_DEFAULT_MIC_SINK "boxcast_mic"
+static const char *env_pick(const char *wxname, const char *bcname)
+{
+	const char *v;
+	(void)wxname;
+	v = getenv(bcname);
+	return (v && v[0]) ? v : NULL;
+}
+#endif
+
+static const char *env_or(const char *wxname, const char *bcname, const char *fallback)
+{
+	const char *v = env_pick(wxname, bcname);
+	return v ? v : fallback;
 }
 
-static int env_int(const char *name, int fallback)
+static int env_int(const char *wxname, const char *bcname, int fallback)
 {
-	const char *v = getenv(name);
-	if (!v || !v[0])
-		return fallback;
-	return atoi(v);
+	const char *v = env_pick(wxname, bcname);
+	return v ? atoi(v) : fallback;
 }
 
 void bc_config_defaults(bc_config *cfg)
 {
 	memset(cfg, 0, sizeof *cfg);
-	snprintf(cfg->bind_addr, sizeof cfg->bind_addr, "%s", env_or("BOXCAST_BIND", "0.0.0.0"));
-	cfg->port = env_int("BOXCAST_PORT", 8443);
-	snprintf(cfg->cert_path, sizeof cfg->cert_path, "%s", env_or("BOXCAST_CERT", ""));
-	snprintf(cfg->key_path, sizeof cfg->key_path, "%s", env_or("BOXCAST_KEY", ""));
-	snprintf(cfg->display, sizeof cfg->display, "%s", env_or("BOXCAST_DISPLAY", env_or("DISPLAY", ":0")));
-	snprintf(cfg->web_root, sizeof cfg->web_root, "%s", env_or("BOXCAST_WEB_ROOT", ""));
-	cfg->width = env_int("BOXCAST_WIDTH", 0);
-	cfg->height = env_int("BOXCAST_HEIGHT", 0);
-	cfg->fps = env_int("BOXCAST_FPS", 30);
-	cfg->quality = env_int("BOXCAST_QUALITY", 88);
-	snprintf(cfg->pulse_monitor, sizeof cfg->pulse_monitor, "%s", env_or("BOXCAST_PULSE_MONITOR", ""));
-	snprintf(cfg->mic_sink, sizeof cfg->mic_sink, "%s", env_or("BOXCAST_MIC_SINK", "boxcast_mic"));
-	snprintf(cfg->webcam_device, sizeof cfg->webcam_device, "%s", env_or("BOXCAST_WEBCAM_DEVICE", ""));
-	cfg->webcam_width = env_int("BOXCAST_WEBCAM_WIDTH", 1280);
-	cfg->webcam_height = env_int("BOXCAST_WEBCAM_HEIGHT", 720);
-	cfg->heartbeat_timeout_ms = env_int("BOXCAST_HEARTBEAT_TIMEOUT_MS", 10000);
-	cfg->hidden_timeout_ms = env_int("BOXCAST_HIDDEN_TIMEOUT_MS", 15000);
-	cfg->silent_rms = env_int("BOXCAST_SILENT_RMS", 80);
-	cfg->http_only = getenv("BOXCAST_HTTP") && getenv("BOXCAST_HTTP")[0] == '1';
+	snprintf(cfg->bind_addr, sizeof cfg->bind_addr, "%s", env_or("WXCAST_BIND", "BOXCAST_BIND", "0.0.0.0"));
+	cfg->port = env_int("WXCAST_PORT", "BOXCAST_PORT", 8443);
+	snprintf(cfg->cert_path, sizeof cfg->cert_path, "%s", env_or("WXCAST_CERT", "BOXCAST_CERT", ""));
+	snprintf(cfg->key_path, sizeof cfg->key_path, "%s", env_or("WXCAST_KEY", "BOXCAST_KEY", ""));
+	snprintf(cfg->display, sizeof cfg->display, "%s", env_or("WXCAST_DISPLAY", "BOXCAST_DISPLAY", env_or("DISPLAY", "DISPLAY", ":0")));
+	snprintf(cfg->web_root, sizeof cfg->web_root, "%s", env_or("WXCAST_WEB_ROOT", "BOXCAST_WEB_ROOT", ""));
+	cfg->width = env_int("WXCAST_WIDTH", "BOXCAST_WIDTH", 0);
+	cfg->height = env_int("WXCAST_HEIGHT", "BOXCAST_HEIGHT", 0);
+	cfg->fps = env_int("WXCAST_FPS", "BOXCAST_FPS", 30);
+	cfg->quality = env_int("WXCAST_QUALITY", "BOXCAST_QUALITY", 88);
+	snprintf(cfg->pulse_monitor, sizeof cfg->pulse_monitor, "%s", env_or("WXCAST_PULSE_MONITOR", "BOXCAST_PULSE_MONITOR", ""));
+	snprintf(cfg->mic_sink, sizeof cfg->mic_sink, "%s", env_or("WXCAST_MIC_SINK", "BOXCAST_MIC_SINK", BC_DEFAULT_MIC_SINK));
+	snprintf(cfg->webcam_device, sizeof cfg->webcam_device, "%s", env_or("WXCAST_WEBCAM_DEVICE", "BOXCAST_WEBCAM_DEVICE", ""));
+	cfg->webcam_width = env_int("WXCAST_WEBCAM_WIDTH", "BOXCAST_WEBCAM_WIDTH", 1280);
+	cfg->webcam_height = env_int("WXCAST_WEBCAM_HEIGHT", "BOXCAST_WEBCAM_HEIGHT", 720);
+	cfg->heartbeat_timeout_ms = env_int("WXCAST_HEARTBEAT_TIMEOUT_MS", "BOXCAST_HEARTBEAT_TIMEOUT_MS", 10000);
+	cfg->hidden_timeout_ms = env_int("WXCAST_HIDDEN_TIMEOUT_MS", "BOXCAST_HIDDEN_TIMEOUT_MS", 15000);
+	cfg->silent_rms = env_int("WXCAST_SILENT_RMS", "BOXCAST_SILENT_RMS", 80);
+	cfg->http_only = env_pick("WXCAST_HTTP", "BOXCAST_HTTP") && env_pick("WXCAST_HTTP", "BOXCAST_HTTP")[0] == '1';
 	cfg->verbose = false;
 }
 
 void bc_config_usage(const char *argv0)
 {
 	fprintf(stderr,
-		"boxcast %s — X11 dirty-tile remote desktop for a single Linux display\n\n"
+		"%s %s — X11 dirty-tile remote desktop for a single Linux display\n\n"
 		"Usage: %s [options]\n"
 		"  --bind ADDR                 Listen address (default 0.0.0.0)\n"
 		"  --port N                    Listen port (default 8443)\n"
@@ -67,9 +88,15 @@ void bc_config_usage(const char *argv0)
 		"  --heartbeat-timeout-ms N    Drop session after missing heartbeats (default 10000)\n"
 		"  --hidden-timeout-ms N       Drop hidden+silent session (default 15000)\n"
 		"  --silent-rms N              RMS threshold for silence (default 80)\n"
+#ifdef WXCAST
+		"  --bitrate KBPS              Accepted for compatibility (unused)\n"
+		"  --crf N                     Accepted for compatibility (unused)\n"
+		"  --preset NAME               Accepted for compatibility (unused)\n"
+		"  --allow-escape              Forward Escape keys to X11\n"
+#endif
 		"  --verbose                   Debug logging\n"
 		"  --help                      Show this help\n",
-		BOXCAST_VERSION, argv0);
+		BC_APP_NAME, BOXCAST_VERSION, argv0);
 }
 
 int bc_config_parse(bc_config *cfg, int argc, char **argv)
@@ -146,6 +173,13 @@ int bc_config_parse(bc_config *cfg, int argc, char **argv)
 		} else if (!strcmp(a, "--silent-rms")) {
 			NEED();
 			cfg->silent_rms = atoi(v);
+#ifdef WXCAST
+		} else if (!strcmp(a, "--bitrate") || !strcmp(a, "--crf") || !strcmp(a, "--preset")) {
+			NEED();
+			(void)v;
+		} else if (!strcmp(a, "--allow-escape")) {
+			cfg->allow_escape = true;
+#endif
 		} else if (!strcmp(a, "--verbose")) {
 			cfg->verbose = true;
 		} else {

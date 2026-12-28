@@ -10,6 +10,7 @@ struct bc_input {
 	Display *dpy;
 	int width;
 	int height;
+	bool allow_escape;
 };
 
 bc_input *bc_input_open(const char *display, int width, int height)
@@ -33,6 +34,12 @@ bc_input *bc_input_open(const char *display, int width, int height)
 	in->width = width;
 	in->height = height;
 	return in;
+}
+
+void bc_input_set_allow_escape(bc_input *in, bool allow)
+{
+	if (in)
+		in->allow_escape = allow;
 }
 
 void bc_input_close(bc_input *in)
@@ -162,6 +169,12 @@ void bc_input_key(bc_input *in, const char *key, const char *code, bool down)
 	ks = keysym_from_name(key, code);
 	if (ks == NoSymbol)
 		return;
+#ifdef WXCAST
+	if (ks == XK_Escape && !in->allow_escape) {
+		bc_log_debug("dropping Escape to protect WeChat session");
+		return;
+	}
+#endif
 	kc = XKeysymToKeycode(in->dpy, ks);
 	if (!kc)
 		return;

@@ -38,7 +38,15 @@ struct bc_capture {
 	int raw_n;
 	bool dirty;
 	int wake[2];
+	/* Full-screen snapshot used for coherent per-frame capture. */
+	XImage *snap;
+	XShmSegmentInfo snap_shm;
+	bool snap_shm_ok;
+	bool snap_valid;
 };
+
+static bool attach_snapshot(bc_capture *cap);
+static void destroy_snapshot(bc_capture *cap);
 
 static int shm_error;
 static int (*prev_xerr)(Display *, XErrorEvent *);
@@ -235,6 +243,9 @@ bc_capture *bc_capture_open(const char *display, int req_w, int req_h)
 
 	if (!attach_shm_image(cap, 256, 256))
 		bc_log_warn("XShm unavailable, falling back to XGetImage");
+	cap->snap_shm_ok = attach_snapshot(cap);
+	if (!cap->snap_shm_ok)
+		bc_log_warn("XShm snapshot unavailable, snapshots use XGetImage");
 
 	if (XFixesQueryExtension(cap->dpy, &cap->fixes_event, &cap->fixes_error)) {
 		int major = 0, minor = 0;
@@ -274,6 +285,7 @@ void bc_capture_close(bc_capture *cap)
 	if (cap->damage)
 		XDamageDestroy(cap->dpy, cap->damage);
 	destroy_shm_image(cap);
+	destroy_snapshot(cap);
 	if (cap->wake[0] >= 0)
 		close(cap->wake[0]);
 	if (cap->wake[1] >= 0)
@@ -438,6 +450,60 @@ int bc_capture_take_dirty(bc_capture *cap, bc_rect *out, int max, bool force_ful
 	return n;
 }
 
+
+static bool attach_snapshot(bc_capture *cap)
+{
+	int major, minor;
+	Bool pixmaps;
+	if (!XShmQueryVersion(cap->dpy, &major, &minor, &pixmaps))
+		return false;
+	cap->snap = XShmCreateImage(cap->dpy, DefaultVisual(cap->dpy, cap->screen),
+				    (unsigned)DefaultDepth(cap->dpy, cap->screen), ZPixmap,
+				    NULL, &cap->snap_shm, (unsigned)cap->width, (unsigned)cap->height);
+	if (!cap->snap)
+		return false;
+	cap->snap_shm.shmid = shmget(IPC_PRIVATE,
+					    (size_t)cap->snap->bytes_per_line * (size_t)cap->snap->height,
+					    IPC_CREAT | 0777);
+	if (cap->snap_shm.shmid < 0) {
+		XDestroyImage(cap->snap);
+		cap->snap = NULL;
+		return false;
+	}
+	cap->snap_shm.shmaddr = cap->snap->data = shmat(cap->snap_shm.shmid, NULL, 0);
+	cap->snap_shm.readOnly = False;
+	shm_error = 0;
+	prev_xerr = XSetErrorHandler(shm_xerr);
+	XShmAttach(cap->dpy, &cap->snap_shm);
+	XSync(cap->dpy, False);
+	XSetErrorHandler(prev_xerr);
+	shmctl(cap->snap_shm.shmid, IPC_RMID, NULL);
+	if (shm_error || cap->snap_shm.shmaddr == (char *)-1) {
+		if (cap->snap_shm.shmaddr && cap->snap_shm.shmaddr != (char *)-1)
+			shmdt(cap->snap_shm.shmaddr);
+		XDestroyImage(cap->snap);
+		cap->snap = NULL;
+		return false;
+	}
+	return true;
+}
+
+static void destroy_snapshot(bc_capture *cap)
+{
+	if (!cap->snap)
+		return;
+	if (cap->snap_shm_ok) {
+		XShmDetach(cap->dpy, &cap->snap_shm);
+		XDestroyImage(cap->snap);
+		if (cap->snap_shm.shmaddr && cap->snap_shm.shmaddr != (char *)-1)
+			shmdt(cap->snap_shm.shmaddr);
+	} else {
+		XDestroyImage(cap->snap);
+	}
+	cap->snap = NULL;
+	cap->snap_valid = false;
+}
+
 static void copy_image_rect(XImage *img, int src_x, int src_y, int w, int h, uint8_t *bgra)
 {
 	int y, x;
@@ -485,5 +551,39 @@ int bc_capture_rect(bc_capture *cap, const bc_rect *rin, uint8_t *bgra)
 		copy_image_rect(img, 0, 0, r.w, r.h, bgra);
 		XDestroyImage(img);
 	}
+	return 0;
+}
+
+int bc_capture_snapshot(bc_capture *cap)
+{
+	if (!cap)
+		return -1;
+	cap->snap_valid = false;
+	if (cap->snap_shm_ok && cap->snap) {
+		if (!XShmGetImage(cap->dpy, cap->root, cap->snap, 0, 0, AllPlanes))
+			return -1;
+		cap->snap_valid = true;
+		return 0;
+	}
+	if (cap->snap)
+		XDestroyImage(cap->snap);
+	cap->snap = XGetImage(cap->dpy, cap->root, 0, 0, (unsigned)cap->width,
+			      (unsigned)cap->height, AllPlanes, ZPixmap);
+	if (!cap->snap)
+		return -1;
+	cap->snap_valid = true;
+	return 0;
+}
+
+int bc_capture_snapshot_rect(bc_capture *cap, const bc_rect *rin, uint8_t *bgra)
+{
+	bc_rect r;
+	if (!cap || !rin || !bgra || !cap->snap_valid || !cap->snap)
+		return -1;
+	r = *rin;
+	clip_rect(cap, &r);
+	if (r.w <= 0 || r.h <= 0)
+		return -1;
+	copy_image_rect(cap->snap, r.x, r.y, r.w, r.h, bgra);
 	return 0;
 }

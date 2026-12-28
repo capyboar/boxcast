@@ -1,7 +1,11 @@
 (() => {
   document.documentElement.classList.toggle("standalone", Boolean(window.navigator.standalone || (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches)));
   const screen = document.getElementById("screen");
-  const ctx = screen.getContext("2d", { alpha: false, desynchronized: true });
+  const ctx = screen.getContext("2d", { alpha: false });
+  /* Offscreen backbuffer: tiles of a frame are composited here, then the whole
+     frame is presented to the visible canvas in one requestAnimationFrame. */
+  const back = document.createElement("canvas");
+  const backCtx = back.getContext("2d", { alpha: false });
   const overlay = document.getElementById("overlay");
   const pill = document.getElementById("pill");
   const btnMic = document.getElementById("btnMic");
@@ -32,7 +36,6 @@
     heartbeat: 0,
     tilesDrawn: 0,
     audioFrames: 0,
-    drawChain: Promise.resolve(),
     audioCtx: null,
     nextAudioTime: 0,
     micNode: null,
@@ -143,19 +146,103 @@
     }
   }
 
-  async function drawTile(buf) {
+  /* Frame assembly. Server sets byte 1 bit 0 (FRAME_END) on the last tile of each
+     frame. Tiles decode in parallel; a frame is committed only once FRAME_END has
+     arrived and every tile of that frame has decoded. Committed frames are painted
+     onto the backbuffer in order and shown atomically on the next animation frame. */
+  const frames = {
+    open: null,
+    done: [],
+    nextSeq: 1,
+    presentSeq: 1,
+    raf: 0,
+  };
+
+  function newFrame() {
+    return { seq: frames.nextSeq++, tiles: [], left: 0, ended: false };
+  }
+
+  function resetFrames() {
+    frames.open = null;
+    frames.done = [];
+    frames.nextSeq = 1;
+    frames.presentSeq = 1;
+    if (frames.raf) {
+      cancelAnimationFrame(frames.raf);
+      frames.raf = 0;
+    }
+  }
+
+  function syncBackbuffer() {
+    if (back.width !== screen.width || back.height !== screen.height) {
+      back.width = screen.width;
+      back.height = screen.height;
+    }
+  }
+
+  function presentFrames() {
+    frames.raf = 0;
+    frames.done.sort((a, b) => a.seq - b.seq);
+    let painted = false;
+    while (frames.done.length && frames.done[0].seq === frames.presentSeq) {
+      const f = frames.done.shift();
+      frames.presentSeq += 1;
+      syncBackbuffer();
+      for (const t of f.tiles) {
+        if (!t.bmp) continue;
+        backCtx.drawImage(t.bmp, t.x, t.y, t.w, t.h);
+        t.bmp.close();
+        t.bmp = null;
+        state.tilesDrawn += 1;
+      }
+      painted = true;
+    }
+    if (painted) {
+      syncBackbuffer();
+      ctx.drawImage(back, 0, 0);
+    }
+    if (frames.done.length) schedulePresent();
+  }
+
+  function schedulePresent() {
+    if (!frames.raf) frames.raf = requestAnimationFrame(presentFrames);
+  }
+
+  function maybeCommit(f) {
+    if (!f.ended || f.left > 0 || f.committed) return;
+    f.committed = true;
+    frames.done.push(f);
+    schedulePresent();
+  }
+
+  function queueTile(buf) {
     if (!buf || buf.byteLength < 10) return;
     const view = new DataView(buf);
     if (view.getUint8(0) !== 1) return;
-    const x = view.getUint16(2, true);
-    const y = view.getUint16(4, true);
-    const w = view.getUint16(6, true);
-    const h = view.getUint16(8, true);
+    if (!frames.open) frames.open = newFrame();
+    const f = frames.open;
+    const tile = {
+      x: view.getUint16(2, true),
+      y: view.getUint16(4, true),
+      w: view.getUint16(6, true),
+      h: view.getUint16(8, true),
+      bmp: null,
+    };
+    f.tiles.push(tile);
+    f.left += 1;
+    const end = (view.getUint8(1) & 1) !== 0;
     const jpeg = buf.slice(10);
-    const bmp = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
-    ctx.drawImage(bmp, x, y, w, h);
-    bmp.close();
-    state.tilesDrawn += 1;
+    createImageBitmap(new Blob([jpeg], { type: "image/jpeg" })).then((bmp) => {
+      tile.bmp = bmp;
+    }).catch(() => {}).then(() => {
+      f.left -= 1;
+      maybeCommit(f);
+    });
+    if (end) {
+      f.ended = true;
+      frames.open = null;
+      maybeCommit(f);
+    }
   }
 
   function audioContext() {
@@ -298,7 +385,7 @@
     }
     stopCamera(false);
     state.connected = false;
-    state.drawChain = Promise.resolve();
+    resetFrames();
     setControls(false);
   }
 
@@ -345,7 +432,7 @@
           playSpeaker(buf);
           return;
         }
-        state.drawChain = state.drawChain.then(() => drawTile(buf)).catch(() => {});
+        queueTile(buf);
         return;
       }
       let msg;

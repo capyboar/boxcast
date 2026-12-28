@@ -33,6 +33,7 @@ typedef struct bc_config {
 	int hidden_timeout_ms;
 	int silent_rms;
 	bool verbose;
+	bool allow_escape;
 } bc_config;
 
 #endif

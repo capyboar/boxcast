@@ -72,7 +72,11 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	#ifdef WXCAST
+	bc_log_info("wxcast %s ready (idle, no capture until a client connects)", BOXCAST_VERSION);
+#else
 	bc_log_info("boxcast %s ready (idle, no capture until a client connects)", BOXCAST_VERSION);
+#endif
 	while (!g_stop) {
 		bc_http_poll(http, 200);
 		bc_session_flush(g_session);

@@ -17,7 +17,8 @@ SRC := \
 	src/x11_clipboard.c \
 	src/media.c \
 	src/webcam.c \
-	src/session.c
+	src/session.c \
+	src/actions.c
 
 OBJ := $(SRC:.c=.o)
 HDR := $(wildcard src/*.h)
