@@ -14,11 +14,19 @@
 
 #define WEBCAM_RETRY_MS 1000
 
-enum webcam_fmt {
-	WEBCAM_FMT_NONE = 0,
-	WEBCAM_FMT_YUYV,
-	WEBCAM_FMT_MJPEG,
-};
+/*
+ * The V4L2 output device (a v4l2loopback node) is opened and set to packed
+ * YUYV at the configured size as soon as the webcam object is created, and the
+ * file descriptor stays open for the whole lifetime of the process. While a
+ * writer holds the loopback device, its format cannot be changed, so a reader
+ * (for example an application that opens the camera before any browser sends
+ * frames) cannot lock it to another pixel format such as MJPEG.
+ *
+ * When the browser camera is off, or a session ends, one black frame is
+ * written so the last picture does not stay frozen for readers, but the
+ * device is not closed. If the device cannot be opened or locked at startup,
+ * bc_webcam_maintain() retries once per second.
+ */
 
 struct bc_webcam {
 	char device[256];
@@ -27,9 +35,7 @@ struct bc_webcam {
 	int fd;
 	bool enabled;
 	bool warned;
-	enum webcam_fmt mode;
-	int out_w;
-	int out_h;
+	bool locked;
 	int64_t next_retry_ms;
 	tjhandle tj;
 	uint8_t *rgb;
@@ -37,6 +43,7 @@ struct bc_webcam {
 	int rgb_h;
 	uint8_t *yuyv;
 	int yuyv_len;
+	uint8_t *black;
 };
 
 static int clamp8(int v)
@@ -93,7 +100,7 @@ static void webcam_close_fd(bc_webcam *cam)
 		close(cam->fd);
 		cam->fd = -1;
 	}
-	cam->mode = WEBCAM_FMT_NONE;
+	cam->locked = false;
 }
 
 static void webcam_defer_retry(bc_webcam *cam)
@@ -101,40 +108,32 @@ static void webcam_defer_retry(bc_webcam *cam)
 	cam->next_retry_ms = bc_now_ms() + WEBCAM_RETRY_MS;
 }
 
-/* Try VIDIOC_S_FMT for pixfmt at w x h. Returns 0 on ioctl success. */
-static int webcam_set_fmt(bc_webcam *cam, uint32_t pixfmt, int w, int h,
-			  struct v4l2_format *fmt)
+static int webcam_write_all(bc_webcam *cam, const uint8_t *buf, int len);
+
+/* Write one black frame (limited-range black: Y=16, U=V=128). */
+static void webcam_write_black(bc_webcam *cam)
 {
-	memset(fmt, 0, sizeof *fmt);
-	fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	fmt->fmt.pix.width = (unsigned)w;
-	fmt->fmt.pix.height = (unsigned)h;
-	fmt->fmt.pix.pixelformat = pixfmt;
-	fmt->fmt.pix.field = V4L2_FIELD_NONE;
-	if (pixfmt == V4L2_PIX_FMT_YUYV) {
-		fmt->fmt.pix.bytesperline = (unsigned)w * 2;
-		fmt->fmt.pix.sizeimage = (unsigned)w * (unsigned)h * 2;
-	} else {
-		fmt->fmt.pix.sizeimage = (unsigned)w * (unsigned)h * 2;
-	}
-	return ioctl(cam->fd, VIDIOC_S_FMT, fmt);
+	if (cam->fd < 0 || !cam->locked || !cam->black)
+		return;
+	(void)webcam_write_all(cam, cam->black, cam->yuyv_len);
 }
 
-static int webcam_open(bc_webcam *cam)
+/*
+ * Open the device and lock it to width x height YUYV. Returns 0 when locked.
+ * On failure the fd is closed and the next attempt is deferred by 1 s.
+ */
+static int webcam_lock(bc_webcam *cam)
 {
 	struct v4l2_format fmt;
 	struct v4l2_format cur;
-	int yuyv_errno = 0;
-	int mjpg_errno = 0;
-	uint32_t got = 0;
-	char fcc[5];
 
-	if (cam->fd >= 0)
+	if (cam->fd >= 0 && cam->locked)
 		return 0;
 	if (!cam->device[0])
 		return -1;
 	if (bc_now_ms() < cam->next_retry_ms)
 		return -1;
+	webcam_close_fd(cam);
 	cam->fd = open(cam->device, O_WRONLY);
 	if (cam->fd < 0) {
 		if (!cam->warned) {
@@ -145,78 +144,48 @@ static int webcam_open(bc_webcam *cam)
 		return -1;
 	}
 
-	/* Prefer packed YUYV at the configured size. */
-	if (webcam_set_fmt(cam, V4L2_PIX_FMT_YUYV, cam->width, cam->height, &fmt) < 0) {
-		yuyv_errno = errno;
-	} else if (fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV &&
-		   (int)fmt.fmt.pix.width == cam->width &&
-		   (int)fmt.fmt.pix.height == cam->height) {
-		cam->mode = WEBCAM_FMT_YUYV;
-		cam->out_w = cam->width;
-		cam->out_h = cam->height;
-		cam->next_retry_ms = 0;
-		bc_log_info("webcam %s opened (%dx%d YUYV)", cam->device, cam->width, cam->height);
-		return 0;
-	} else {
-		got = fmt.fmt.pix.pixelformat;
-	}
-
-	/*
-	 * Another client (for example a reader that opened the loopback device
-	 * first) may have locked the format to MJPEG. The incoming frames are
-	 * already JPEG, so write them through unchanged.
-	 */
-	if (webcam_set_fmt(cam, V4L2_PIX_FMT_MJPEG, cam->width, cam->height, &fmt) == 0 &&
-	    fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_MJPEG) {
-		cam->mode = WEBCAM_FMT_MJPEG;
-		cam->out_w = (int)fmt.fmt.pix.width;
-		cam->out_h = (int)fmt.fmt.pix.height;
-		cam->next_retry_ms = 0;
-		bc_log_info("webcam %s opened (%dx%d MJPG passthrough)", cam->device,
-			    cam->out_w, cam->out_h);
-		return 0;
-	}
-	mjpg_errno = errno;
-	if (fmt.fmt.pix.pixelformat)
-		got = fmt.fmt.pix.pixelformat;
-
-	/* The device may be locked to other dimensions: adopt the locked size. */
-	memset(&cur, 0, sizeof cur);
-	cur.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	if (ioctl(cam->fd, VIDIOC_G_FMT, &cur) == 0 && cur.fmt.pix.width && cur.fmt.pix.height &&
-	    ((int)cur.fmt.pix.width != cam->width || (int)cur.fmt.pix.height != cam->height)) {
-		if (webcam_set_fmt(cam, V4L2_PIX_FMT_MJPEG, (int)cur.fmt.pix.width,
-				   (int)cur.fmt.pix.height, &fmt) == 0 &&
-		    fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_MJPEG) {
-			cam->mode = WEBCAM_FMT_MJPEG;
-			cam->out_w = (int)fmt.fmt.pix.width;
-			cam->out_h = (int)fmt.fmt.pix.height;
-			cam->next_retry_ms = 0;
-			bc_log_info("webcam %s opened (%dx%d MJPG passthrough)", cam->device,
-				    cam->out_w, cam->out_h);
-			return 0;
+	memset(&fmt, 0, sizeof fmt);
+	fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	fmt.fmt.pix.width = (unsigned)cam->width;
+	fmt.fmt.pix.height = (unsigned)cam->height;
+	fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+	fmt.fmt.pix.field = V4L2_FIELD_NONE;
+	fmt.fmt.pix.bytesperline = (unsigned)cam->width * 2;
+	fmt.fmt.pix.sizeimage = (unsigned)cam->yuyv_len;
+	if (ioctl(cam->fd, VIDIOC_S_FMT, &fmt) < 0 ||
+	    fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV ||
+	    (int)fmt.fmt.pix.width != cam->width ||
+	    (int)fmt.fmt.pix.height != cam->height) {
+		int s_errno = errno;
+		char fcc[5];
+		memset(&cur, 0, sizeof cur);
+		cur.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+		(void)ioctl(cam->fd, VIDIOC_G_FMT, &cur);
+		fourcc_str(cur.fmt.pix.pixelformat ? cur.fmt.pix.pixelformat : fmt.fmt.pix.pixelformat, fcc);
+		if (!cam->warned) {
+			bc_log_warn("webcam %s could not lock %dx%d YUYV (%s); device format %s %ux%u; retrying",
+				    cam->device, cam->width, cam->height,
+				    strerror(s_errno), fcc, cur.fmt.pix.width, cur.fmt.pix.height);
+			cam->warned = true;
 		}
-		mjpg_errno = errno;
-		if (fmt.fmt.pix.pixelformat)
-			got = fmt.fmt.pix.pixelformat;
-	} else if (cur.fmt.pix.pixelformat) {
-		got = cur.fmt.pix.pixelformat;
+		webcam_close_fd(cam);
+		webcam_defer_retry(cam);
+		return -1;
 	}
 
-	fourcc_str(got, fcc);
-	bc_log_warn("webcam %s rejected %dx%d YUYV (%s) and MJPG (%s); device format %s %ux%u",
-		    cam->device, cam->width, cam->height,
-		    yuyv_errno ? strerror(yuyv_errno) : "format mismatch",
-		    mjpg_errno ? strerror(mjpg_errno) : "format mismatch",
-		    fcc, cur.fmt.pix.width, cur.fmt.pix.height);
-	webcam_close_fd(cam);
-	webcam_defer_retry(cam);
-	return -1;
+	cam->locked = true;
+	cam->warned = false;
+	cam->next_retry_ms = 0;
+	bc_log_info("webcam %s locked (%dx%d YUYV)", cam->device, cam->width, cam->height);
+	/* Push one frame so the loopback device has a defined picture and format. */
+	webcam_write_black(cam);
+	return cam->locked ? 0 : -1;
 }
 
 bc_webcam *bc_webcam_create(const bc_config *cfg)
 {
 	bc_webcam *cam = calloc(1, sizeof *cam);
+	int i;
 	if (!cam)
 		return NULL;
 	cam->fd = -1;
@@ -231,15 +200,32 @@ bc_webcam *bc_webcam_create(const bc_config *cfg)
 	snprintf(cam->device, sizeof cam->device, "%s", cfg->webcam_device);
 	cam->yuyv_len = cam->width * cam->height * 2;
 	cam->yuyv = malloc((size_t)cam->yuyv_len);
+	cam->black = malloc((size_t)cam->yuyv_len);
 	cam->tj = tjInitDecompress();
-	if (!cam->yuyv || !cam->tj) {
+	if (!cam->yuyv || !cam->black || !cam->tj) {
 		bc_webcam_destroy(cam);
 		return NULL;
 	}
-	if (cam->device[0])
-		bc_log_info("webcam device configured: %s (%dx%d, on demand)",
+	for (i = 0; i < cam->yuyv_len; i += 2)
+		cam->black[i] = 0x10;
+	for (i = 1; i < cam->yuyv_len; i += 2)
+		cam->black[i] = 0x80;
+	if (cam->device[0]) {
+		bc_log_info("webcam device configured: %s (%dx%d YUYV, locked at startup)",
 			    cam->device, cam->width, cam->height);
+		/* Lock immediately so no reader can pick another format first. */
+		(void)webcam_lock(cam);
+	}
 	return cam;
+}
+
+void bc_webcam_maintain(bc_webcam *cam)
+{
+	if (!cam || !cam->device[0])
+		return;
+	if (cam->fd >= 0 && cam->locked)
+		return;
+	(void)webcam_lock(cam);
 }
 
 void bc_webcam_close(bc_webcam *cam)
@@ -247,18 +233,22 @@ void bc_webcam_close(bc_webcam *cam)
 	if (!cam)
 		return;
 	cam->enabled = false;
-	webcam_close_fd(cam);
+	/* Keep the fd open so the YUYV lock survives; just clear the picture. */
+	if (cam->locked)
+		webcam_write_black(cam);
 }
 
 void bc_webcam_destroy(bc_webcam *cam)
 {
 	if (!cam)
 		return;
-	bc_webcam_close(cam);
+	cam->enabled = false;
+	webcam_close_fd(cam);
 	if (cam->tj)
 		tjDestroy(cam->tj);
 	free(cam->rgb);
 	free(cam->yuyv);
+	free(cam->black);
 	free(cam);
 }
 
@@ -273,10 +263,11 @@ void bc_webcam_set_enabled(bc_webcam *cam, bool on)
 	if (!cam->device[0])
 		return;
 	cam->enabled = true;
-	cam->warned = false;
-	cam->next_retry_ms = 0;
-	/* Failure is not fatal: frames keep retrying (with backoff) in push. */
-	(void)webcam_open(cam);
+	if (cam->fd < 0 || !cam->locked) {
+		cam->warned = false;
+		cam->next_retry_ms = 0;
+		(void)webcam_lock(cam);
+	}
 }
 
 static int webcam_write_all(bc_webcam *cam, const uint8_t *buf, int len)
@@ -310,14 +301,8 @@ int bc_webcam_push_jpeg(bc_webcam *cam, const uint8_t *jpeg, int len)
 	int w = 0, h = 0, subsamp = 0, cs = 0;
 	if (!cam || !cam->enabled || !jpeg || len < 4)
 		return -1;
-	if (cam->fd < 0 && webcam_open(cam) < 0)
+	if ((cam->fd < 0 || !cam->locked) && webcam_lock(cam) < 0)
 		return -1;
-
-	if (cam->mode == WEBCAM_FMT_MJPEG) {
-		if (len <= 2 || jpeg[0] != 0xff || jpeg[1] != 0xd8)
-			return -1;
-		return webcam_write_all(cam, jpeg, len);
-	}
 
 	if (tjDecompressHeader3(cam->tj, jpeg, (unsigned long)len, &w, &h, &subsamp, &cs) < 0) {
 		bc_log_warn("webcam JPEG header failed: %s", tjGetErrorStr());

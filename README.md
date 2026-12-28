@@ -112,7 +112,7 @@ pactl set-default-source VirtualMic
 sudo modprobe v4l2loopback exclusive_caps=1 card_label=boxcast
 ```
 
-Without the script, boxcast reads the monitor of the default PulseAudio (or PipeWire-Pulse) sink and writes microphone audio to the sink named by `--mic-sink` (default `boxcast_mic`), creating it as a null sink if needed. Webcam frames are written as packed YUYV. Install the v4l2loopback kernel module (for example `v4l2loopback-dkms` on Debian) before using `--webcam`.
+Without the script, boxcast reads the monitor of the default PulseAudio (or PipeWire-Pulse) sink and writes microphone audio to the sink named by `--mic-sink` (default `boxcast_mic`), creating it as a null sink if needed. Webcam frames are written as packed YUYV. When `--webcam-device` is set, boxcast opens the device at startup, sets it to YUYV at the configured size and writes one black frame, then keeps that file descriptor open for its whole lifetime, so the loopback format stays locked to YUYV even while no browser is sending camera frames. If the device is unavailable at startup, boxcast retries once per second. When the browser camera is turned off or a session ends, one black frame is written so readers do not keep showing the last picture. Install the v4l2loopback kernel module (for example `v4l2loopback-dkms` on Debian) before using `--webcam`.
 
 ### Command-line options
 

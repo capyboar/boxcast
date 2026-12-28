@@ -517,6 +517,9 @@ void bc_session_tick(bc_session_mgr *s)
 	outmsg local[INQ_MAX];
 	int n, i;
 
+	/* Re-lock the webcam if the startup YUYV lock has not succeeded yet. */
+	bc_webcam_maintain(s->webcam);
+
 	pthread_mutex_lock(&s->mu);
 	n = s->in_n;
 	memcpy(local, s->inq, sizeof(outmsg) * (size_t)n);
