@@ -325,10 +325,13 @@ int bc_audio_start(bc_audio *a, bc_audio_packet_fn cb, void *user)
 	memset(&play_attr, 0xff, sizeof play_attr);
 	/* Browser mic audio arrives over Wi-Fi with jitter. Keep a 160 ms target
 	 * buffer and allow up to 480 ms so bursts are absorbed instead of dropped.
-	 * prebuf = 0: after a brief underrun, never pause playback to re-buffer. */
+	 * prebuf stays at the PulseAudio default (tlength): with prebuf = 0 the
+	 * stream starts empty, and once it has been idle/underrun for a while
+	 * later mic audio is accepted but never played, so the mic goes silent
+	 * whenever it is switched on more than a moment after the session starts
+	 * or pauses mid-use. */
 	play_attr.tlength = BC_FRAME_BYTES * 8;
 	play_attr.maxlength = BC_FRAME_BYTES * 24;
-	play_attr.prebuf = 0;
 	play_attr.minreq = BC_FRAME_BYTES;
 	a->play = pa_stream_new(a->ctx, "browser-mic", &ss, NULL);
 	if (a->play) {
