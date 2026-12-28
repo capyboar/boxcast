@@ -1,0 +1,12 @@
+.git
+/boxcast
+*.o
+src/web_assets.c
+tests/x11_probe
+tests/x11_paint
+tests/make_jpeg
+certs/
+node_modules/
+package.json
+package-lock.json
+.cache/

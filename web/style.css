@@ -1,0 +1,129 @@
+:root {
+  color-scheme: dark;
+  --bg: #000;
+  --fg: #e8edf2;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  touch-action: none;
+}
+#stage {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+}
+/* iPadOS standalone PWA status bar clearance */
+html.standalone #stage {
+  top: max(env(safe-area-inset-top, 0px), 32px);
+  bottom: 0;
+  align-items: flex-start;
+}
+#screen {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  image-rendering: auto;
+}
+#overlay {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  font-size: 14px;
+  z-index: 4;
+  pointer-events: none;
+}
+#overlay[hidden] { display: none !important; }
+#pill {
+  position: fixed;
+  left: calc(8px + env(safe-area-inset-left));
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 16px;
+  background: rgba(12, 14, 18, 0.38);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  z-index: 6;
+}
+#pill[hidden] { display: none !important; }
+/* 40x40 touch target around a compact 16px icon. */
+#pill button {
+  appearance: none;
+  position: relative;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 14px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.88);
+}
+#pill button svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#btnMic.on, #btnCam.on {
+  background: rgba(46, 184, 114, 0.92);
+  color: #fff;
+}
+
+/* Stop iPadOS Safari / WebKit from selecting or highlighting the canvas while
+   dragging a remote window with the mouse button held down. */
+html, body, #stage, #screen, #keyTrap, #pill, #pill button, #pill button svg {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+  touch-action: none;
+}
+::selection { background: transparent; }
+::-webkit-selection { background: transparent; }
+
+/* In-viewport 1x1 hidden textarea so iPadOS Safari opens a hardware-keyboard session. */
+#keyTrap {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  font-size: 16px;
+  line-height: 16px;
+  color: transparent;
+  background: transparent;
+  caret-color: transparent;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
