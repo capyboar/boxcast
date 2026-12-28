@@ -797,7 +797,7 @@
     if (state.camBusy || !state.camStream || !state.ws || state.ws.readyState !== 1) return;
     if (!video.videoWidth || !video.videoHeight) return;
     /* Weak-network backpressure, skip this frame instead of queueing latency. */
-    if (state.ws.bufferedAmount > 262144) return;
+    if (state.ws.bufferedAmount > 65536) return;
     state.camBusy = true;
     try {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -807,7 +807,7 @@
       const packet = new Uint8Array(1 + jpeg.length);
       packet[0] = 2;
       packet.set(jpeg, 1);
-      if (state.ws.bufferedAmount > 262144) return;
+      if (state.ws.bufferedAmount > 65536) return;
       state.ws.send(packet);
       state.camFrames++;
     } finally {
@@ -913,7 +913,7 @@
       packet[0] = 0x4d; packet[1] = 0x49; packet[2] = 0x43; packet[3] = 0x30;
       const view = new DataView(packet.buffer);
       for (let i = 0; i < chunk.length; i++) view.setInt16(4 + i * 2, chunk[i], true);
-      if (state.ws.bufferedAmount > 65536) continue;
+      if (state.ws.bufferedAmount > 524288) continue;
       state.ws.send(packet);
     }
   }

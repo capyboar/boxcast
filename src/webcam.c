@@ -11,8 +11,13 @@
 #include <sys/ioctl.h>
 #include <turbojpeg.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #define WEBCAM_RETRY_MS 1000
+
+static int webcam_decode_write(bc_webcam *cam, const uint8_t *jpeg, int len);
+static void *webcam_worker(void *arg);
 
 /*
  * The V4L2 output device (a v4l2loopback node) is opened and set to packed
@@ -33,7 +38,7 @@ struct bc_webcam {
 	int width;
 	int height;
 	int fd;
-	bool enabled;
+	atomic_bool enabled;
 	bool warned;
 	bool locked;
 	int64_t next_retry_ms;
@@ -44,6 +49,16 @@ struct bc_webcam {
 	uint8_t *yuyv;
 	int yuyv_len;
 	uint8_t *black;
+	pthread_mutex_t mu;
+	pthread_mutex_t dev_mu;
+	pthread_cond_t cv;
+	pthread_t worker;
+	bool worker_on;
+	bool stop;
+	bool black_pending;
+	uint8_t *pending;
+	int pending_len;
+	int pending_cap;
 };
 
 static int clamp8(int v)
@@ -99,6 +114,9 @@ static void webcam_close_fd(bc_webcam *cam)
 	if (cam->fd >= 0) {
 		close(cam->fd);
 		cam->fd = -1;
+	pthread_mutex_init(&cam->mu, NULL);
+	pthread_mutex_init(&cam->dev_mu, NULL);
+	pthread_cond_init(&cam->cv, NULL);
 	}
 	cam->locked = false;
 }
@@ -182,6 +200,54 @@ static int webcam_lock(bc_webcam *cam)
 	return cam->locked ? 0 : -1;
 }
 
+
+static void *webcam_worker(void *arg)
+{
+	bc_webcam *cam = arg;
+
+	pthread_mutex_lock(&cam->mu);
+	while (!cam->stop) {
+		uint8_t *jpeg = NULL;
+		int len = 0;
+		bool black = false;
+
+		while (!cam->stop && !cam->pending && !cam->black_pending)
+			pthread_cond_wait(&cam->cv, &cam->mu);
+		if (cam->stop)
+			break;
+		if (cam->black_pending) {
+			cam->black_pending = false;
+			black = true;
+		} else {
+			jpeg = cam->pending;
+			len = cam->pending_len;
+			cam->pending = NULL;
+			cam->pending_len = 0;
+			cam->pending_cap = 0;
+		}
+		if (black) {
+			pthread_mutex_unlock(&cam->mu);
+			pthread_mutex_lock(&cam->dev_mu);
+			if (cam->locked)
+				webcam_write_black(cam);
+			pthread_mutex_unlock(&cam->dev_mu);
+			pthread_mutex_lock(&cam->mu);
+			continue;
+		}
+		/* Decode outside nothing shared with the socket thread except the
+		 * device fd, which is only written by this worker, maintain, and disable.
+		 * Drop the queue lock while decoding so MIC0 is not blocked behind it,
+		 * then take it again for the device write. */
+		pthread_mutex_unlock(&cam->mu);
+		if (jpeg)
+			(void)webcam_decode_write(cam, jpeg, len);
+		free(jpeg);
+		pthread_mutex_lock(&cam->mu);
+	}
+	pthread_mutex_unlock(&cam->mu);
+	return NULL;
+}
+
 bc_webcam *bc_webcam_create(const bc_config *cfg)
 {
 	bc_webcam *cam = calloc(1, sizeof *cam);
@@ -210,11 +276,19 @@ bc_webcam *bc_webcam_create(const bc_config *cfg)
 		cam->black[i] = 0x10;
 	for (i = 1; i < cam->yuyv_len; i += 2)
 		cam->black[i] = 0x80;
+	if (pthread_create(&cam->worker, NULL, webcam_worker, cam) != 0) {
+		bc_log_error("webcam worker thread failed");
+		bc_webcam_destroy(cam);
+		return NULL;
+	}
+	cam->worker_on = true;
 	if (cam->device[0]) {
 		bc_log_info("webcam device configured: %s (%dx%d YUYV, locked at startup)",
 			    cam->device, cam->width, cam->height);
 		/* Lock immediately so no reader can pick another format first. */
+		pthread_mutex_lock(&cam->dev_mu);
 		(void)webcam_lock(cam);
+		pthread_mutex_unlock(&cam->dev_mu);
 	}
 	return cam;
 }
@@ -223,27 +297,48 @@ void bc_webcam_maintain(bc_webcam *cam)
 {
 	if (!cam || !cam->device[0])
 		return;
-	if (cam->fd >= 0 && cam->locked)
-		return;
-	(void)webcam_lock(cam);
+	pthread_mutex_lock(&cam->dev_mu);
+	if (cam->fd < 0 || !cam->locked)
+		(void)webcam_lock(cam);
+	pthread_mutex_unlock(&cam->dev_mu);
 }
 
 void bc_webcam_close(bc_webcam *cam)
 {
 	if (!cam)
 		return;
-	cam->enabled = false;
-	/* Keep the fd open so the YUYV lock survives; just clear the picture. */
-	if (cam->locked)
-		webcam_write_black(cam);
+	pthread_mutex_lock(&cam->mu);
+	atomic_store(&cam->enabled, false);
+	free(cam->pending);
+	cam->pending = NULL;
+	cam->pending_len = 0;
+	cam->pending_cap = 0;
+	/* Keep the fd open so the YUYV lock survives; worker clears the picture. */
+	cam->black_pending = true;
+	pthread_cond_signal(&cam->cv);
+	pthread_mutex_unlock(&cam->mu);
 }
 
 void bc_webcam_destroy(bc_webcam *cam)
 {
 	if (!cam)
 		return;
-	cam->enabled = false;
+	if (cam->worker_on) {
+		pthread_mutex_lock(&cam->mu);
+		cam->stop = true;
+		atomic_store(&cam->enabled, false);
+		pthread_cond_signal(&cam->cv);
+		pthread_mutex_unlock(&cam->mu);
+		pthread_join(cam->worker, NULL);
+		cam->worker_on = false;
+	}
+	atomic_store(&cam->enabled, false);
+	free(cam->pending);
+	cam->pending = NULL;
 	webcam_close_fd(cam);
+	pthread_cond_destroy(&cam->cv);
+	pthread_mutex_destroy(&cam->mu);
+	pthread_mutex_destroy(&cam->dev_mu);
 	if (cam->tj)
 		tjDestroy(cam->tj);
 	free(cam->rgb);
@@ -262,12 +357,17 @@ void bc_webcam_set_enabled(bc_webcam *cam, bool on)
 	}
 	if (!cam->device[0])
 		return;
-	cam->enabled = true;
+	pthread_mutex_lock(&cam->mu);
+	atomic_store(&cam->enabled, true);
+	cam->black_pending = false;
+	pthread_mutex_unlock(&cam->mu);
+	pthread_mutex_lock(&cam->dev_mu);
 	if (cam->fd < 0 || !cam->locked) {
 		cam->warned = false;
 		cam->next_retry_ms = 0;
 		(void)webcam_lock(cam);
 	}
+	pthread_mutex_unlock(&cam->dev_mu);
 }
 
 static int webcam_write_all(bc_webcam *cam, const uint8_t *buf, int len)
@@ -296,12 +396,11 @@ static int webcam_write_all(bc_webcam *cam, const uint8_t *buf, int len)
 	return 0;
 }
 
-int bc_webcam_push_jpeg(bc_webcam *cam, const uint8_t *jpeg, int len)
+static int webcam_decode_write(bc_webcam *cam, const uint8_t *jpeg, int len)
 {
 	int w = 0, h = 0, subsamp = 0, cs = 0;
-	if (!cam || !cam->enabled || !jpeg || len < 4)
-		return -1;
-	if ((cam->fd < 0 || !cam->locked) && webcam_lock(cam) < 0)
+	int rc;
+	if (!cam || !jpeg || len < 4)
 		return -1;
 
 	if (tjDecompressHeader3(cam->tj, jpeg, (unsigned long)len, &w, &h, &subsamp, &cs) < 0) {
@@ -324,5 +423,40 @@ int bc_webcam_push_jpeg(bc_webcam *cam, const uint8_t *jpeg, int len)
 		return -1;
 	}
 	rgb_to_yuyv(cam->rgb, w, h, cam->yuyv, cam->width, cam->height);
-	return webcam_write_all(cam, cam->yuyv, cam->yuyv_len);
+	pthread_mutex_lock(&cam->dev_mu);
+	if (!atomic_load(&cam->enabled)) {
+		pthread_mutex_unlock(&cam->dev_mu);
+		return 0;
+	}
+	if ((cam->fd < 0 || !cam->locked) && webcam_lock(cam) < 0) {
+		pthread_mutex_unlock(&cam->dev_mu);
+		return -1;
+	}
+	rc = webcam_write_all(cam, cam->yuyv, cam->yuyv_len);
+	pthread_mutex_unlock(&cam->dev_mu);
+	return rc;
+}
+
+int bc_webcam_push_jpeg(bc_webcam *cam, const uint8_t *jpeg, int len)
+{
+	uint8_t *copy;
+	if (!cam || !jpeg || len < 4)
+		return -1;
+	copy = malloc((size_t)len);
+	if (!copy)
+		return -1;
+	memcpy(copy, jpeg, (size_t)len);
+	pthread_mutex_lock(&cam->mu);
+	if (!atomic_load(&cam->enabled) || cam->stop) {
+		pthread_mutex_unlock(&cam->mu);
+		free(copy);
+		return -1;
+	}
+	free(cam->pending);
+	cam->pending = copy;
+	cam->pending_len = len;
+	cam->pending_cap = len;
+	pthread_cond_signal(&cam->cv);
+	pthread_mutex_unlock(&cam->mu);
+	return 0;
 }
