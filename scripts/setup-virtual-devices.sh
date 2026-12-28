@@ -23,15 +23,16 @@ has() { pactl list short "$1" | cut -f2 | grep -qx "$2"; }
 
 # Virtual speaker. boxcast streams output.monitor to the browser.
 has sinks output || pactl load-module module-null-sink \
-  sink_name=output sink_properties=device.description=output >/dev/null
+  sink_name=output rate=48000 channels=2 sink_properties=device.description=output >/dev/null
 pactl set-default-sink output
 
 # Virtual microphone. boxcast writes browser mic audio to the "input" sink,
 # and VirtualMic exposes it to host applications as a recording source.
+# 48 kHz matches the rate boxcast sends and receives, avoiding resampling.
 has sinks input || pactl load-module module-null-sink \
-  sink_name=input sink_properties=device.description=input >/dev/null
+  sink_name=input rate=48000 channels=2 sink_properties=device.description=input >/dev/null
 has sources VirtualMic || pactl load-module module-remap-source \
-  master=input.monitor source_name=VirtualMic \
+  master=input.monitor source_name=VirtualMic rate=48000 \
   source_properties=device.description=VirtualMic >/dev/null
 pactl set-default-source VirtualMic
 

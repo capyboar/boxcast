@@ -323,9 +323,12 @@ int bc_audio_start(bc_audio *a, bc_audio_packet_fn cb, void *user)
 	}
 
 	memset(&play_attr, 0xff, sizeof play_attr);
-	play_attr.tlength = BC_FRAME_BYTES * 4;
-	play_attr.maxlength = BC_FRAME_BYTES * 8;
-	play_attr.prebuf = (uint32_t)-1;
+	/* Browser mic audio arrives over Wi-Fi with jitter. Keep a 160 ms target
+	 * buffer and allow up to 480 ms so bursts are absorbed instead of dropped.
+	 * prebuf = 0: after a brief underrun, never pause playback to re-buffer. */
+	play_attr.tlength = BC_FRAME_BYTES * 8;
+	play_attr.maxlength = BC_FRAME_BYTES * 24;
+	play_attr.prebuf = 0;
 	play_attr.minreq = BC_FRAME_BYTES;
 	a->play = pa_stream_new(a->ctx, "browser-mic", &ss, NULL);
 	if (a->play) {
@@ -435,9 +438,19 @@ int bc_audio_play_pcm(bc_audio *a, const uint8_t *pcm, int len)
 		return -1;
 	}
 	writable = pa_stream_writable_size(a->play);
-	if (writable == (size_t)-1 || writable < bytes) {
+	if (writable == (size_t)-1 || writable == 0) {
+		/* Buffer truly full: drop this chunk rather than block /ws. */
 		pa_threaded_mainloop_unlock(a->ml);
 		return 0;
+	}
+	if (writable < bytes) {
+		/* Nearly full: write what fits (whole stereo frames) instead of
+		 * discarding the entire chunk. */
+		bytes = writable - (writable % (BC_CH * 2));
+		if (bytes == 0) {
+			pa_threaded_mainloop_unlock(a->ml);
+			return 0;
+		}
 	}
 	if (pa_stream_write(a->play, stereo, bytes, NULL, 0, PA_SEEK_RELATIVE) < 0) {
 		pa_threaded_mainloop_unlock(a->ml);
